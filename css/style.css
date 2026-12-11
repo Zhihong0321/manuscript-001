@@ -2423,6 +2423,32 @@
   }
   .af-content a.xref:hover { border-bottom-style: solid; }
 
+  /* Narrative & conceptual illustrations (.af-illus) */
+  .af-content .af-illus {
+    max-width: 780px;
+    margin: 26px auto 30px;
+    background: var(--af-ink);
+    border-radius: 8px;
+    overflow: hidden;
+    box-shadow: 0 6px 24px rgba(11, 31, 46, 0.16);
+  }
+  .af-content .af-illus img {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+  .af-content .af-illus figcaption {
+    color: #C4D6DC;
+    font-size: 0.82em;
+    line-height: 1.65;
+    padding: 10px 18px 14px;
+    text-align: center;
+  }
+  @media (max-width: 680px) {
+    .af-content .af-illus { margin: 20px auto 24px; border-radius: 6px; }
+    .af-content .af-illus figcaption { font-size: 0.8em; padding: 9px 14px 12px; text-align: left; }
+  }
+
   /* Cards: .key, .quote, .land, .prove */
   .af-content .key,
   .af-content .quote {

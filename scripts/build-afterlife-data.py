@@ -486,6 +486,7 @@ def main():
     contents = []
 
     def add_content(cid, lang, title, subtitle, part_label, body_html):
+        body_html = extract_and_rewrite_images(body_html)
         assert 'data:image/' not in body_html, f'Base64 data:image found in {cid} ({lang})'
         contents.append({
             'chapter_id': cid,
