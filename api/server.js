@@ -137,13 +137,44 @@ async function initDB() {
         updated_at TIMESTAMP DEFAULT NOW()
       );
     `);
-    // Ensure default book exists
+    // Ensure default book exists & extended book metadata columns exist
+    const extendedCols = [
+      ['subtitle_zh', 'VARCHAR(300)'],
+      ['subtitle_en', 'VARCHAR(300)'],
+      ['eyebrow_zh', 'VARCHAR(300)'],
+      ['eyebrow_en', 'VARCHAR(300)'],
+      ['cover_image', 'VARCHAR(300)'],
+      ['volume_label', 'VARCHAR(100)'],
+      ['edition_year_zh', 'VARCHAR(100)'],
+      ['edition_year_en', 'VARCHAR(100)'],
+      ['accent_word_zh', 'VARCHAR(50)'],
+      ['accent_word_en', 'VARCHAR(50)'],
+      ['variants_json', 'TEXT'],
+    ];
+    for (const [col, type] of extendedCols) {
+      await client.query(`ALTER TABLE books ADD COLUMN IF NOT EXISTS ${col} ${type}`);
+    }
     await client.query(`
       INSERT INTO books (id, slug, title_zh, title_en, author_zh, author_en, is_published, sort_order)
       VALUES ('fake-god', 'fake-god', '原来我们都在侍奉假神', 'Are We Serving a Fake God?', '颜志鸿', 'Gan Zhi Hong', true, 0)
       ON CONFLICT (id) DO NOTHING
     `);
-    // Ensure book_id column exists on chapters + chapter_content
+    await client.query(`
+      UPDATE books SET
+        subtitle_zh     = COALESCE(subtitle_zh, '一面镜子'),
+        subtitle_en     = COALESCE(subtitle_en, 'A Mirror'),
+        eyebrow_zh      = COALESCE(eyebrow_zh, '写给教牧|传道人|教会领袖'),
+        eyebrow_en      = COALESCE(eyebrow_en, 'For pastors|preachers|church leaders'),
+        cover_image     = COALESCE(cover_image, '/image/golden_calf.png'),
+        volume_label    = COALESCE(volume_label, 'Volume One'),
+        edition_year_zh = COALESCE(edition_year_zh, '初版　·　2026'),
+        edition_year_en = COALESCE(edition_year_en, 'First Edition · 2026'),
+        accent_word_zh  = COALESCE(accent_word_zh, '侍奉'),
+        accent_word_en  = COALESCE(accent_word_en, 'Serving'),
+        variants_json   = COALESCE(variants_json, '[{"code":"zh","label":"中","longLabel":"中文"},{"code":"en","label":"EN","longLabel":"ENG"}]')
+      WHERE id = 'fake-god'
+    `);
+    // Ensure book_id column exists on chapters + chapter_content + reviews + read_progress + payments
     const chBookId = await client.query("SELECT column_name FROM information_schema.columns WHERE table_name='chapters' AND column_name='book_id'");
     if (chBookId.rows.length === 0) {
       await client.query('ALTER TABLE chapters ADD COLUMN book_id VARCHAR(50)');
@@ -155,6 +186,10 @@ async function initDB() {
       await client.query('ALTER TABLE chapter_content ADD COLUMN book_id VARCHAR(50)');
       await client.query("UPDATE chapter_content SET book_id = 'fake-god' WHERE book_id IS NULL");
       await client.query('ALTER TABLE chapter_content ALTER COLUMN book_id SET NOT NULL');
+    }
+    for (const tbl of ['reviews', 'read_progress', 'payments']) {
+      await client.query(`ALTER TABLE ${tbl} ADD COLUMN IF NOT EXISTS book_id VARCHAR(50)`);
+      await client.query(`UPDATE ${tbl} SET book_id = 'fake-god' WHERE book_id IS NULL`);
     }
     console.log('[DB] all tables ready');
 
@@ -232,7 +267,10 @@ app.get('/api/books', async (req, res) => {
   try {
     const result = await pool.query(`
       SELECT id, slug, title_zh, title_en, author_zh, author_en, sort_order,
-             cover_verse_zh, cover_verse_en, cover_verse_ref
+             cover_verse_zh, cover_verse_en, cover_verse_ref,
+             subtitle_zh, subtitle_en, eyebrow_zh, eyebrow_en, cover_image,
+             volume_label, edition_year_zh, edition_year_en,
+             accent_word_zh, accent_word_en, variants_json
       FROM books WHERE is_published = true ORDER BY sort_order
     `);
     res.json(result.rows);
@@ -247,7 +285,10 @@ app.get('/api/books/:bookId', async (req, res) => {
   try {
     const result = await pool.query(`
       SELECT id, slug, title_zh, title_en, author_zh, author_en, sort_order,
-             cover_verse_zh, cover_verse_en, cover_verse_ref, is_published
+             cover_verse_zh, cover_verse_en, cover_verse_ref, is_published,
+             subtitle_zh, subtitle_en, eyebrow_zh, eyebrow_en, cover_image,
+             volume_label, edition_year_zh, edition_year_en,
+             accent_word_zh, accent_word_en, variants_json
       FROM books WHERE id = $1 OR slug = $1
     `, [bookId]);
     if (result.rows.length === 0) return res.status(404).json({ error: 'Book not found' });
@@ -402,15 +443,21 @@ app.put('/api/admin/chapters/:id', requireAdmin, async (req, res) => {
 // ─── Admin: Create/update book ───────────────────────────────────────────────
 app.post('/api/admin/books', requireAdmin, async (req, res) => {
   const { id, slug, title_zh, title_en, author_zh, author_en, is_published, sort_order,
-          cover_verse_zh, cover_verse_en, cover_verse_ref } = req.body;
+          cover_verse_zh, cover_verse_en, cover_verse_ref,
+          subtitle_zh, subtitle_en, eyebrow_zh, eyebrow_en, cover_image,
+          volume_label, edition_year_zh, edition_year_en,
+          accent_word_zh, accent_word_en, variants_json } = req.body;
   if (!id || !slug || !title_zh || !title_en) {
     return res.status(400).json({ error: 'id, slug, title_zh, title_en are required' });
   }
   try {
     const result = await pool.query(`
       INSERT INTO books (id, slug, title_zh, title_en, author_zh, author_en, is_published, sort_order,
-                         cover_verse_zh, cover_verse_en, cover_verse_ref)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                         cover_verse_zh, cover_verse_en, cover_verse_ref,
+                         subtitle_zh, subtitle_en, eyebrow_zh, eyebrow_en, cover_image,
+                         volume_label, edition_year_zh, edition_year_en,
+                         accent_word_zh, accent_word_en, variants_json)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
       ON CONFLICT (id) DO UPDATE SET
         slug = EXCLUDED.slug,
         title_zh = EXCLUDED.title_zh,
@@ -422,12 +469,27 @@ app.post('/api/admin/books', requireAdmin, async (req, res) => {
         cover_verse_zh = EXCLUDED.cover_verse_zh,
         cover_verse_en = EXCLUDED.cover_verse_en,
         cover_verse_ref = EXCLUDED.cover_verse_ref,
+        subtitle_zh = COALESCE(EXCLUDED.subtitle_zh, books.subtitle_zh),
+        subtitle_en = COALESCE(EXCLUDED.subtitle_en, books.subtitle_en),
+        eyebrow_zh = COALESCE(EXCLUDED.eyebrow_zh, books.eyebrow_zh),
+        eyebrow_en = COALESCE(EXCLUDED.eyebrow_en, books.eyebrow_en),
+        cover_image = COALESCE(EXCLUDED.cover_image, books.cover_image),
+        volume_label = COALESCE(EXCLUDED.volume_label, books.volume_label),
+        edition_year_zh = COALESCE(EXCLUDED.edition_year_zh, books.edition_year_zh),
+        edition_year_en = COALESCE(EXCLUDED.edition_year_en, books.edition_year_en),
+        accent_word_zh = COALESCE(EXCLUDED.accent_word_zh, books.accent_word_zh),
+        accent_word_en = COALESCE(EXCLUDED.accent_word_en, books.accent_word_en),
+        variants_json = COALESCE(EXCLUDED.variants_json, books.variants_json),
         updated_at = NOW()
       RETURNING *
     `, [id, slug, title_zh, title_en, author_zh || null, author_en || null,
         is_published !== undefined ? is_published : false,
         sort_order || 0,
-        cover_verse_zh || null, cover_verse_en || null, cover_verse_ref || null]);
+        cover_verse_zh || null, cover_verse_en || null, cover_verse_ref || null,
+        subtitle_zh || null, subtitle_en || null, eyebrow_zh || null, eyebrow_en || null, cover_image || null,
+        volume_label || null, edition_year_zh || null, edition_year_en || null,
+        accent_word_zh || null, accent_word_en || null,
+        typeof variants_json === 'string' ? variants_json : (variants_json ? JSON.stringify(variants_json) : null)]);
     res.json(result.rows[0]);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -452,8 +514,11 @@ app.post('/api/admin/stripe-mode', requireAdmin, async (req, res) => {
 
 // ─── Public: Reviews ─────────────────────────────────────────────────────────
 app.get('/api/reviews', async (req, res) => {
+  const bookId = req.query.book_id;
   try {
-    const result = await pool.query('SELECT id, name, role_church, comment, created_at FROM reviews ORDER BY created_at DESC');
+    const result = bookId
+      ? await pool.query('SELECT id, name, role_church, comment, book_id, created_at FROM reviews WHERE book_id = $1 ORDER BY created_at DESC', [bookId])
+      : await pool.query('SELECT id, name, role_church, comment, book_id, created_at FROM reviews ORDER BY created_at DESC');
     res.json(result.rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -461,12 +526,13 @@ app.get('/api/reviews', async (req, res) => {
 });
 
 app.post('/api/reviews', async (req, res) => {
-  const { name, role_church, comment, contact } = req.body;
+  const { name, role_church, comment, contact, book_id } = req.body;
   if (!comment || !comment.trim()) return res.status(400).json({ error: '评语不能为空' });
+  const targetBook = (book_id || 'fake-god').toString().slice(0, 50);
   try {
     const result = await pool.query(
-      'INSERT INTO reviews (name, role_church, comment, contact) VALUES ($1, $2, $3, $4) RETURNING id, name, role_church, comment, created_at',
-      [name?.trim().slice(0,100) || null, role_church?.trim().slice(0,150) || null, comment.trim(), contact?.trim().slice(0,150) || null]
+      'INSERT INTO reviews (name, role_church, comment, contact, book_id) VALUES ($1, $2, $3, $4, $5) RETURNING id, name, role_church, comment, book_id, created_at',
+      [name?.trim().slice(0,100) || null, role_church?.trim().slice(0,150) || null, comment.trim(), contact?.trim().slice(0,150) || null, targetBook]
     );
     res.status(201).json(result.rows[0]);
   } catch (err) {
@@ -476,10 +542,11 @@ app.post('/api/reviews', async (req, res) => {
 
 // ─── Public: Reading progress ────────────────────────────────────────────────
 app.post('/api/reading-progress', async (req, res) => {
-  const { browser_id, chapter } = req.body;
+  const { browser_id, chapter, book_id } = req.body;
   if (!browser_id || !chapter) return res.status(400).json({ error: 'Missing fields' });
+  const targetBook = (book_id || 'fake-god').toString().slice(0, 50);
   try {
-    await pool.query('INSERT INTO read_progress (browser_id, chapter) VALUES ($1, $2) ON CONFLICT DO NOTHING', [browser_id, chapter]);
+    await pool.query('INSERT INTO read_progress (browser_id, chapter, book_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING', [browser_id, chapter, targetBook]);
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -491,7 +558,7 @@ app.post('/api/checkout', async (req, res) => {
   const s = getStripe();
   if (!s) return res.status(503).json({ error: 'Stripe not configured for mode: ' + stripeMode });
 
-  const { amount, currency } = req.body;
+  const { amount, currency, book_id } = req.body;
   const cur = (currency || 'myr').toLowerCase();
   if (!['myr', 'usd'].includes(cur)) return res.status(400).json({ error: 'Invalid currency' });
 
@@ -508,7 +575,23 @@ app.post('/api/checkout', async (req, res) => {
     || `${req.headers['x-forwarded-proto'] || 'https'}://${req.headers.host}`
     || 'https://ganzhihong.com';
 
-  console.log('[CHECKOUT] Creating session:', { amountNum, cur, mode: stripeMode, baseUrl });
+  // Resolve book metadata for description & return URL
+  const targetBook = (book_id || 'fake-god').toString().slice(0, 50);
+  let bookId = 'fake-god';
+  let bookSlug = 'fake-god';
+  let bookTitle = '原来我们都在侍奉假神';
+  let bookAuthor = '颜志鸿';
+  try {
+    const bRes = await pool.query('SELECT id, slug, title_zh, author_zh FROM books WHERE id = $1 OR slug = $1', [targetBook]);
+    if (bRes.rows.length > 0) {
+      bookId = bRes.rows[0].id;
+      bookSlug = bRes.rows[0].slug;
+      bookTitle = bRes.rows[0].title_zh || bookTitle;
+      bookAuthor = bRes.rows[0].author_zh || bookAuthor;
+    }
+  } catch (e) { /* fallback to defaults */ }
+
+  console.log('[CHECKOUT] Creating session:', { amountNum, cur, mode: stripeMode, baseUrl, bookId });
 
   try {
     const session = await s.checkout.sessions.create({
@@ -517,19 +600,19 @@ app.post('/api/checkout', async (req, res) => {
       line_items: [{
         price_data: {
           currency: cur,
-          product_data: { name: '支持这本书 · Support This Book', description: '《原来我们都在侍奉假神》— 颜志鸿' },
+          product_data: { name: '支持这本书 · Support This Book', description: `《${bookTitle}》— ${bookAuthor}` },
           unit_amount: amountNum,
         },
         quantity: 1,
       }],
-      success_url: `${baseUrl}/?thanks=1&session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${baseUrl}/?cancelled=1`,
+      success_url: `${baseUrl}/books/${bookSlug}/?thanks=1&session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${baseUrl}/books/${bookSlug}/?cancelled=1`,
     });
 
     // Record payment in DB
     await pool.query(
-      'INSERT INTO payments (stripe_session_id, amount_cents, currency, status, mode) VALUES ($1, $2, $3, $4, $5)',
-      [session.id, amountNum, cur, 'pending', stripeMode]
+      'INSERT INTO payments (stripe_session_id, amount_cents, currency, status, mode, book_id) VALUES ($1, $2, $3, $4, $5, $6)',
+      [session.id, amountNum, cur, 'pending', stripeMode, bookId]
     );
 
     res.json({ url: session.url, session_id: session.id, mode: stripeMode });
@@ -676,8 +759,11 @@ app.post('/api/admin/payments/sync', requireAdmin, async (req, res) => {
 
 // ─── Admin: Reading analytics ────────────────────────────────────────────────
 app.get('/api/admin/reading', requireAdmin, async (req, res) => {
+  const bookId = req.query.book_id;
   try {
-    const result = await pool.query('SELECT chapter, COUNT(DISTINCT browser_id) as readers FROM read_progress GROUP BY chapter ORDER BY chapter');
+    const result = bookId
+      ? await pool.query('SELECT book_id, chapter, COUNT(DISTINCT browser_id) as readers FROM read_progress WHERE book_id = $1 GROUP BY book_id, chapter ORDER BY chapter', [bookId])
+      : await pool.query('SELECT book_id, chapter, COUNT(DISTINCT browser_id) as readers FROM read_progress GROUP BY book_id, chapter ORDER BY book_id, chapter');
     res.json(result.rows);
   } catch (err) { res.status(500).json({ error: err.message }); }
 });

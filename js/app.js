@@ -1,15 +1,35 @@
 ﻿(() => {
   /* ───── state ───── */
-  let currentBook = detectBookId(); // book slug from URL or default
+  const DEFAULT_VARIANTS = [
+    { code: 'zh', label: '中', longLabel: '中文' },
+    { code: 'en', label: 'EN', longLabel: 'ENG' },
+  ];
+  let currentBook = detectBookId(); // book slug from URL or null
   let bookMeta = null; // loaded from /api/books/:id
+  let bookVariants = DEFAULT_VARIANTS;
   let currentLang = localStorage.getItem('ebook-lang') || 'zh';
   let chapters = []; // loaded from API
   let currentChapterIdx = 0;
   let chapterCache = {}; // cache fetched content: { 'fake-god:zh:ch1': {...}, ... }
+  let userPickedFontSize = false;
 
   function detectBookId() {
     const m = window.location.pathname.match(/^\/books\/([^/]+)/);
     return m ? m[1] : null; // null = store view
+  }
+
+  function isEnglishUI() { return currentLang === 'en'; }
+  function uiLangKey() { return isEnglishUI() ? 'en' : 'zh'; }
+  function isEditionBook() { return bookVariants.some(v => v.code !== 'zh' && v.code !== 'en'); }
+
+  function parseVariants(meta) {
+    if (meta && meta.variants_json) {
+      try {
+        const parsed = typeof meta.variants_json === 'string' ? JSON.parse(meta.variants_json) : meta.variants_json;
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+      } catch (e) { /* fallback */ }
+    }
+    return DEFAULT_VARIANTS;
   }
 
   /* ───── i18n (UI strings only — no book content here anymore) ───── */
@@ -30,7 +50,9 @@
       coverVol: 'Volume One', coverAudience: ['写给教牧', '传道人', '教会领袖'],
       coverSubtitle: '一面镜子',
       coverTitle: ['原来我们', '都在<span class="accent">侍奉</span>', '假　神'],
-      coverVerse: '<span class="ref">— 出埃及记 32:7</span>耶和华对摩西说：<br/>「你下山吧，因为你从埃及地<br/>领出来的百姓已经败坏了。」',
+      coverVerse: '耶和华对摩西说：<br/>「你下山吧，因为你从埃及地<br/>领出来的百姓已经败坏了。」',
+      coverVerseRef: '出埃及记 32:7',
+      coverImage: '/image/golden_calf.png',
       coverYear: '初版　·　2026', backCover: '返回封面', backToc: '返回目录',
       tocCrumb: '目　录 · CONTENTS', editing: '编 辑 中',
       editingMsg: '本章内容正在编排中。完整内容将在后续版本更新。',
@@ -52,7 +74,9 @@
       coverVol: 'Volume One', coverAudience: ['For pastors', 'preachers', 'church leaders'],
       coverSubtitle: 'A Mirror',
       coverTitle: ['Are We', 'Actually <span class="accent">Serving</span>', 'a Fake God?'],
-      coverVerse: '<span class="ref">— Exodus 32:7</span>The LORD said to Moses:<br/>"Go down, because your people,<br/>whom you brought up out of Egypt,<br/>have become corrupt."',
+      coverVerse: 'The LORD said to Moses:<br/>"Go down, because your people,<br/>whom you brought up out of Egypt,<br/>have become corrupt."',
+      coverVerseRef: 'Exodus 32:7',
+      coverImage: '/image/golden_calf.png',
       coverYear: 'First Edition · 2026', backCover: 'Back to cover', backToc: 'Back to contents',
       tocCrumb: 'CONTENTS', editing: 'IN PROGRESS',
       editingMsg: 'This chapter is being prepared. Full content will be available in a future update.',
@@ -61,7 +85,7 @@
   };
 
 
-  function t(key) { return (i18n[currentLang] || i18n.zh)[key] || (i18n.zh)[key] || key; }
+  function t(key) { return (i18n[uiLangKey()] || i18n.zh)[key] || (i18n.zh)[key] || key; }
 
   /* ───── API helpers ───── */
   const API_BASE = '/api';
@@ -102,9 +126,9 @@
   const readerArticle = document.querySelector('#view-reader .reader');
 
   /* ───── view routing ───── */
-  function go(name, chapterId) {
+  function go(name, chapterId, anchorId) {
     if (name === 'reader') {
-      loadChapter(chapterId || chapters[currentChapterIdx]?.id || 'preface');
+      loadChapter(chapterId || chapters[currentChapterIdx]?.id || chapters[0]?.id || 'preface', anchorId);
     }
     if (name === 'store') {
       // Navigate to root (store)
@@ -114,10 +138,10 @@
     Object.entries(views).forEach(([k, el]) => el.classList.toggle('is-active', k === name));
     document.body.dataset.current = name;
     progress.style.display = (name === 'reader') ? 'block' : 'none';
-    window.scrollTo({ top: 0, behavior: 'instant' });
+    if (!anchorId) window.scrollTo({ top: 0, behavior: 'instant' });
   }
 
-  async function loadChapter(chapterId) {
+  async function loadChapter(chapterId, anchorId) {
     const idx = chapters.findIndex(c => c.id === chapterId);
     if (idx === -1) return;
     currentChapterIdx = idx;
@@ -129,9 +153,9 @@
     // Update crumb
     if (crumb) {
       const label = ch.chapter_num && ch.chapter_num.match(/^\d+$/)
-        ? (currentLang === 'en' ? 'Ch.' + ch.chapter_num.replace(/^0/,'') : '第' + ch.chapter_num.replace(/^0/,'') + '章')
+        ? (isEnglishUI() ? 'Ch.' + ch.chapter_num.replace(/^0/,'') : '第' + ch.chapter_num.replace(/^0/,'') + '章')
         : ch.title;
-      crumb.textContent = label + ' · ' + ch.title;
+      crumb.textContent = label === ch.title ? ch.title : label + ' · ' + ch.title;
     }
 
     // Highlight TOC
@@ -143,6 +167,15 @@
     try {
       const data = await fetchChapterContent(chapterId);
       renderChapter(data, idx);
+      if (anchorId) {
+        requestAnimationFrame(() => {
+          const targetEl = document.getElementById(anchorId);
+          if (targetEl) targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          else window.scrollTo({ top: 0, behavior: 'instant' });
+        });
+      } else {
+        window.scrollTo({ top: 0, behavior: 'instant' });
+      }
     } catch (err) {
       console.error('[LOAD]', err);
       renderChapterPlaceholder(ch, idx);
@@ -167,7 +200,53 @@
     readerArticle.innerHTML = header + '<div class="prose">' + body + '<div class="signoff">' + t('signoff') + '</div>' + nav + '</div>';
 
     // Translate support page elements if this is the support chapter
-    if (ch.id === 'support') translateSupportPage();
+    if (ch.id === 'support' || ch.id.endsWith('-support')) translateSupportPage();
+    if (ch.id === 'af-appendix') initAppendixControls();
+  }
+
+  function initAppendixControls() {
+    const q = readerArticle.querySelector('#gl-q');
+    const tabs = Array.from(readerArticle.querySelectorAll('.gl-tab'));
+    const cards = Array.from(readerArticle.querySelectorAll('.gl-card'));
+    const grids = Array.from(readerArticle.querySelectorAll('.gl-grid'));
+    const secs = Array.from(readerArticle.querySelectorAll('.gl-sec'));
+    const cnt = readerArticle.querySelector('#gl-count');
+    const empty = readerArticle.querySelector('#gl-empty');
+    if (!q || !cards.length) return;
+    let activeTab = 'all';
+    const total = cards.length;
+
+    function apply() {
+      const term = (q.value || '').trim().toLowerCase();
+      let shown = 0;
+      cards.forEach(c => {
+        const okTab = activeTab === 'all' || c.dataset.kind === activeTab;
+        const okSearch = !term || (c.dataset.search || '').includes(term);
+        const vis = okTab && okSearch;
+        c.classList.toggle('hidden', !vis);
+        if (vis) shown++;
+      });
+      grids.forEach(g => {
+        const any = g.querySelector('.gl-card:not(.hidden)');
+        const prev = g.previousElementSibling;
+        g.classList.toggle('hidden', !any);
+        if (prev && prev.classList.contains('gl-sub-head')) prev.classList.toggle('hidden', !any);
+      });
+      secs.forEach(s => {
+        const okTab = activeTab === 'all' || s.dataset.kind === activeTab;
+        const any = s.querySelector('.gl-card:not(.hidden)');
+        s.classList.toggle('hidden', !(okTab && any));
+      });
+      if (cnt) cnt.textContent = `显示 ${shown} / ${total} 项`;
+      if (empty) empty.style.display = shown ? 'none' : 'block';
+    }
+
+    tabs.forEach(tab => tab.addEventListener('click', () => {
+      activeTab = tab.dataset.tab;
+      tabs.forEach(x => x.setAttribute('aria-pressed', x === tab ? 'true' : 'false'));
+      apply();
+    }));
+    q.addEventListener('input', apply);
   }
 
   function translateSupportPage() {
@@ -257,16 +336,16 @@
       groups[g].push(ch);
     }
 
-    // Part group display names
+    // Part group display names (for fake-god + dynamic fallback from part_label)
     const partNames = {
       zh: { intro: '引', part1: '第一部　我们看见了什么', part2: '第二部　诊断——敌人在哪里', part3: '第三部　连护教学都可能在服务假神', part4a: '第四部（续）　信心的真相', part4b: '第四部　原型——历史已经给过我们答案', bonus: '番外篇', part5: '第五部　呼召——对教牧领袖说的话', final: '终章　建造', backmatter: '后记与附录', appendix: '附录' },
       en: { intro: 'Preface', part1: 'Part I · What We See', part2: 'Part II · Diagnosis', part3: 'Part III · Apologetics & the Fake God', part4a: 'Part IV · The Truth About Faith', part4b: 'Part IV · The Pattern', bonus: 'Bonus', part5: 'Part V · A Call to Leaders', final: 'Final · Building', backmatter: 'Back Matter', appendix: 'Appendix' }
     };
-    const pn = partNames[currentLang] || partNames.zh;
+    const pn = partNames[uiLangKey()] || partNames.zh;
 
     let html = '';
     for (const g of groupOrder) {
-      const label = pn[g] || g;
+      const label = pn[g] || groups[g][0]?.part_label || g;
       html += `<div class="toc-part"><div class="toc-part-head"><span class="toc-part-title">${label}</span></div><ul class="toc-list">`;
       for (const ch of groups[g]) {
         html += `<li class="toc-item" data-goto="reader" data-chapter="${ch.id}">
@@ -286,7 +365,22 @@
   /* ───── UI language update ───── */
   function updateUILanguage() {
     const coverBackLink = document.querySelector('.cover-back-link');
-    if (coverBackLink) coverBackLink.textContent = currentLang === 'en' ? '← Library' : '← 书房';
+    if (coverBackLink) coverBackLink.textContent = isEnglishUI() ? '← Library' : '← 书房';
+
+    const coverVolEl = document.querySelector('.cover-head > span');
+    if (coverVolEl && t('coverVol')) coverVolEl.textContent = t('coverVol');
+
+    const coverImg = document.querySelector('#view-cover .cover-img');
+    if (coverImg) {
+      const imgSrc = t('coverImage');
+      if (imgSrc) {
+        coverImg.src = imgSrc;
+        coverImg.style.display = 'block';
+      } else {
+        coverImg.removeAttribute('src');
+        coverImg.style.display = 'none';
+      }
+    }
 
     const coverOpen = document.querySelector('.cover-open span:first-child');
     const coverToc = document.querySelector('.cover-toc-link');
@@ -296,16 +390,21 @@
     const coverSub = document.querySelector('.cover-subtitle');
     if (coverSub) coverSub.textContent = t('coverSubtitle');
 
-    const eyebrowSpans = document.querySelectorAll('.cover-eyebrow > span:not(.dot)');
+    const eyebrowEl = document.querySelector('.cover-eyebrow');
     const aud = t('coverAudience');
-    if (eyebrowSpans.length >= 3) { eyebrowSpans[0].textContent = aud[0]; eyebrowSpans[1].textContent = aud[1]; eyebrowSpans[2].textContent = aud[2]; }
+    if (eyebrowEl && Array.isArray(aud) && aud.length) {
+      eyebrowEl.innerHTML = aud.map(s => `<span>${s}</span>`).join('<span class="dot"></span>');
+    }
 
     const titleRows = document.querySelectorAll('.cover-title .row');
     const titleData = t('coverTitle');
-    if (titleRows.length >= 3 && titleData) { titleRows[0].innerHTML = titleData[0]; titleRows[1].innerHTML = titleData[1]; titleRows[2].innerHTML = titleData[2]; }
+    if (titleRows.length >= 3 && titleData) { titleRows[0].innerHTML = titleData[0] || ''; titleRows[1].innerHTML = titleData[1] || ''; titleRows[2].innerHTML = titleData[2] || ''; }
 
     const coverVerse = document.querySelector('.cover-verse');
-    if (coverVerse) coverVerse.innerHTML = t('coverVerse');
+    if (coverVerse) {
+      const ref = t('coverVerseRef');
+      coverVerse.innerHTML = (ref ? `<span class="ref">— ${ref}</span>` : '') + t('coverVerse');
+    }
 
     const coverFoot = document.querySelector('.cover-foot span:first-child');
     if (coverFoot) coverFoot.textContent = t('coverYear');
@@ -321,10 +420,14 @@
 
     const labels = document.querySelectorAll('#drawer .row > .label');
     const labelKeys = ['fontSize', 'lineHeight', 'theme', 'lang'];
-    labels.forEach((el, i) => { if (labelKeys[i]) el.textContent = t(labelKeys[i]); });
+    labels.forEach((el, i) => {
+      if (!labelKeys[i]) return;
+      if (labelKeys[i] === 'lang' && isEditionBook()) el.textContent = '版 本';
+      else el.textContent = t(labelKeys[i]);
+    });
 
     const shareBtn = document.getElementById('drawerSupportLink');
-    if (shareBtn) shareBtn.lastChild.textContent = ' ' + (currentLang === 'en' ? 'Want to support this book?' : '想支持这本书？');
+    if (shareBtn) shareBtn.lastChild.textContent = ' ' + (isEnglishUI() ? 'Want to support this book?' : '想支持这本书？');
 
     const shareTitle = document.querySelector('#shareModal h6');
     if (shareTitle) shareTitle.textContent = t('shareTitle');
@@ -336,7 +439,7 @@
     if (shareRules[1]) shareRules[1].innerHTML = t('shareRule2');
     if (shareRules[2]) { shareRules[2].innerHTML = t('shareRule3'); shareRules[2].style.display = t('shareRule3') ? '' : 'none'; }
 
-    document.documentElement.lang = currentLang === 'en' ? 'en' : 'zh-Hans';
+    document.documentElement.lang = isEnglishUI() ? 'en' : 'zh-Hans';
   }
 
 
@@ -347,7 +450,8 @@
     e.preventDefault();
     const target = el.dataset.goto;
     const chapterId = el.dataset.chapter;
-    if (views[target]) go(target, chapterId);
+    const anchorId = el.dataset.anchor;
+    if (views[target]) go(target, chapterId, anchorId);
   });
 
   /* ───── Reading progress bar ───── */
@@ -383,10 +487,16 @@
   const shareClose = document.getElementById('shareClose');
   const shareWaBtn = document.getElementById('shareWaBtn');
 
+  function getBookDisplayTitle() {
+    if (bookMeta) return isEnglishUI() ? (bookMeta.title_en || bookMeta.title_zh) : (bookMeta.title_zh || bookMeta.title_en);
+    return isEnglishUI() ? 'Are We Serving a Fake God?' : '原来我们都在侍奉假神';
+  }
+
   function openShare() {
     closeDrawer();
     const url = window.location.href;
-    const text = encodeURIComponent('推荐你读这本书：《原来我们都在侍奉假神》\n' + url);
+    const title = getBookDisplayTitle();
+    const text = encodeURIComponent(isEnglishUI() ? `I recommend this book: "${title}"\n${url}` : `推荐你读这本书：《${title}》\n${url}`);
     if (shareWaBtn) shareWaBtn.href = 'https://wa.me/?text=' + text;
     setTimeout(() => { if (shareScrim) shareScrim.classList.add('is-open'); }, 200);
   }
@@ -398,6 +508,7 @@
   const segFont = document.getElementById('segFont');
   if (segFont) segFont.addEventListener('click', (e) => {
     const b = e.target.closest('button'); if (!b) return;
+    userPickedFontSize = true;
     segFont.querySelectorAll('button').forEach(x => x.classList.remove('is-on'));
     b.classList.add('is-on');
     document.documentElement.style.setProperty('--reader-fs', b.dataset.fs + 'px');
@@ -424,65 +535,100 @@
     else document.documentElement.removeAttribute('data-theme');
   });
 
-  /* ───── Language toggle ───── */
+  /* ───── Language / Edition variant toggle ───── */
   const segLang = document.getElementById('segLang');
-  const fontSizes = { zh: [15, 17, 19, 22], en: [16, 18, 20, 23] };
+  const coverLangSwap = document.getElementById('coverLangSwap');
+  const readerVariantSwap = document.getElementById('readerVariantSwap');
+  const fontSizes = { zh: [15, 17, 19, 22], 'zh-easy': [17, 19, 21, 24], en: [16, 18, 20, 23] };
 
   function updateFontButtons() {
     if (!segFont) return;
     const sizes = fontSizes[currentLang] || fontSizes.zh;
     const buttons = segFont.querySelectorAll('button');
     buttons.forEach((btn, i) => { if (sizes[i]) btn.dataset.fs = sizes[i]; });
+    if (!userPickedFontSize && currentLang === 'zh-easy' && buttons[2]) {
+      buttons.forEach(x => x.classList.remove('is-on'));
+      buttons[2].classList.add('is-on');
+    } else if (!userPickedFontSize && currentLang === 'zh' && buttons[1]) {
+      buttons.forEach(x => x.classList.remove('is-on'));
+      buttons[1].classList.add('is-on');
+    }
     const activeBtn = segFont.querySelector('button.is-on');
     if (activeBtn) document.documentElement.style.setProperty('--reader-fs', activeBtn.dataset.fs + 'px');
   }
 
+  function renderVariantControls() {
+    // 1. Cover swap pill (supports 2+ variants cleanly)
+    if (coverLangSwap) {
+      coverLangSwap.innerHTML = bookVariants.map((v, i) =>
+        `${i > 0 ? '<span class="lang-divider">|</span>' : ''}<span class="lang-opt" data-variant="${v.code}" data-active="${v.code === currentLang ? 'true' : 'false'}">${v.label}</span>`
+      ).join('');
+    }
+    // 2. Reader topbar pill (prominent 原版 | 简易版 or 中 | EN)
+    if (readerVariantSwap) {
+      if (bookVariants.length > 1) {
+        readerVariantSwap.style.display = 'inline-flex';
+        readerVariantSwap.innerHTML = bookVariants.map(v =>
+          `<button type="button" data-variant="${v.code}" class="${v.code === currentLang ? 'is-on' : ''}">${v.label}</button>`
+        ).join('');
+      } else {
+        readerVariantSwap.style.display = 'none';
+      }
+    }
+    // 3. Settings drawer segmented control
+    if (segLang) {
+      segLang.innerHTML = bookVariants.map(v =>
+        `<button data-lang="${v.code}" class="${v.code === currentLang ? 'is-on' : ''}">${v.longLabel || v.label}</button>`
+      ).join('');
+    }
+  }
+
   async function switchLanguage(lang) {
+    if (!bookVariants.some(v => v.code === lang)) lang = bookVariants[0].code;
+    const prevChapterId = chapters[currentChapterIdx]?.id;
     currentLang = lang;
-    localStorage.setItem('ebook-lang', currentLang);
-    chapterCache = {}; // clear cache on language switch
-    // Reload chapters list from API
+    if (currentBook) localStorage.setItem('ebook-variant-' + currentBook, currentLang);
+    if (!currentBook || currentBook === 'fake-god') localStorage.setItem('ebook-lang', currentLang);
+    document.body.dataset.variant = currentLang;
+    chapterCache = {}; // clear cache on language/edition switch
     try {
       chapters = await fetchChaptersList();
       renderToc();
     } catch (e) { console.error('[LANG SWITCH]', e); }
-    updateCoverLangSwap();
+    renderVariantControls();
     updateUILanguage();
     updateFontButtons();
     if (document.body.dataset.current === 'reader') {
-      loadChapter(chapters[currentChapterIdx]?.id || 'preface');
+      const targetId = chapters.some(c => c.id === prevChapterId) ? prevChapterId : chapters[0]?.id;
+      if (targetId) loadChapter(targetId);
     }
   }
 
   if (segLang) {
     segLang.addEventListener('click', (e) => {
       const b = e.target.closest('button'); if (!b) return;
-      segLang.querySelectorAll('button').forEach(x => x.classList.remove('is-on'));
-      b.classList.add('is-on');
       switchLanguage(b.dataset.lang);
     });
   }
 
-  /* ───── Cover language swap button ───── */
-  const coverLangSwap = document.getElementById('coverLangSwap');
-  function updateCoverLangSwap() {
-    if (!coverLangSwap) return;
-    const zhSpan = coverLangSwap.querySelector('.lang-zh');
-    const enSpan = coverLangSwap.querySelector('.lang-en');
-    if (zhSpan) zhSpan.dataset.active = currentLang === 'zh' ? 'true' : 'false';
-    if (enSpan) enSpan.dataset.active = currentLang === 'en' ? 'true' : 'false';
-  }
-  if (coverLangSwap) {
-    coverLangSwap.addEventListener('click', () => {
-      const newLang = currentLang === 'zh' ? 'en' : 'zh';
-      if (segLang) {
-        segLang.querySelectorAll('button').forEach(x => x.classList.remove('is-on'));
-        const btn = segLang.querySelector('button[data-lang="' + newLang + '"]');
-        if (btn) btn.classList.add('is-on');
-      }
-      switchLanguage(newLang);
+  if (readerVariantSwap) {
+    readerVariantSwap.addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-variant]'); if (!b) return;
+      if (b.dataset.variant !== currentLang) switchLanguage(b.dataset.variant);
     });
-    updateCoverLangSwap();
+  }
+
+  if (coverLangSwap) {
+    coverLangSwap.addEventListener('click', (e) => {
+      const opt = e.target.closest('[data-variant]');
+      if (opt && opt.dataset.variant) {
+        if (opt.dataset.variant !== currentLang) switchLanguage(opt.dataset.variant);
+        return;
+      }
+      const curIdx = bookVariants.findIndex(v => v.code === currentLang);
+      const next = bookVariants[(curIdx + 1) % bookVariants.length];
+      if (next) switchLanguage(next.code);
+    });
   }
 
 
@@ -516,14 +662,15 @@
     if (!btn) return;
     e.preventDefault();
     const type = btn.dataset.share;
-    const text = currentLang === 'en' ? 'I recommend this book: "All This Time, We\'ve Been Serving a Fake God"\n' : '推荐你读这本书：《原来我们都在侍奉假神》\n';
+    const title = getBookDisplayTitle();
+    const text = isEnglishUI() ? `I recommend this book: "${title}"\n` : `推荐你读这本书：《${title}》\n`;
     const url = SITE_URL;
     if (type === 'whatsapp') window.open('https://wa.me/?text=' + encodeURIComponent(text + url), '_blank');
     else if (type === 'telegram') window.open('https://t.me/share/url?url=' + encodeURIComponent(url) + '&text=' + encodeURIComponent(text), '_blank');
     else if (type === 'copy') {
       navigator.clipboard.writeText(url).then(() => {
-        btn.textContent = currentLang === 'en' ? '✓ Copied' : '✓ 已复制';
-        setTimeout(() => { btn.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> ' + (currentLang === 'en' ? 'Copy Link' : '复制链接'); }, 2000);
+        btn.textContent = isEnglishUI() ? '✓ Copied' : '✓ 已复制';
+        setTimeout(() => { btn.innerHTML = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> ' + (isEnglishUI() ? 'Copy Link' : '复制链接'); }, 2000);
       });
     }
   });
@@ -549,21 +696,21 @@
       input.style.borderColor = 'var(--accent)';
       payBtn.textContent = currency === 'myr' ? '很抱歉，Stripe Payment 最低支持 RM2 付款' : 'Sorry, minimum payment is $1 USD';
       payBtn.style.fontSize = '13px';
-      setTimeout(() => { payBtn.textContent = currentLang === 'en' ? 'Support This Book' : '支持这本书'; payBtn.style.fontSize = ''; }, 4000);
+      setTimeout(() => { payBtn.textContent = isEnglishUI() ? 'Support This Book' : '支持这本书'; payBtn.style.fontSize = ''; }, 4000);
       return;
     }
     payBtn.disabled = true; payBtn.textContent = '...';
     try {
-      const res = await fetch('/api/checkout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ amount: amount * 100, currency }) });
+      const res = await fetch('/api/checkout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ amount: amount * 100, currency, book_id: currentBook || 'fake-god' }) });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
       if (data.url) window.location.href = data.url;
       else throw new Error(data.error || 'No checkout URL returned');
     } catch (err) {
       console.error('[Checkout]', err);
-      payBtn.textContent = currentLang === 'en' ? 'Error — try again' : '出错了，请重试';
+      payBtn.textContent = isEnglishUI() ? 'Error — try again' : '出错了，请重试';
       payBtn.disabled = false;
-      setTimeout(() => { payBtn.textContent = currentLang === 'en' ? 'Support This Book' : '支持这本书'; }, 4000);
+      setTimeout(() => { payBtn.textContent = isEnglishUI() ? 'Support This Book' : '支持这本书'; }, 4000);
     }
   });
 
@@ -572,7 +719,8 @@
   if (drawerSupportLink) {
     drawerSupportLink.addEventListener('click', (e) => {
       e.preventDefault(); closeDrawer();
-      setTimeout(() => go('reader', 'support'), 200);
+      const supCh = chapters.find(c => c.id === 'support' || c.id.endsWith('-support'));
+      setTimeout(() => go('reader', supCh ? supCh.id : 'support'), 200);
     });
   }
 
@@ -633,30 +781,27 @@
       }
 
       grid.innerHTML = storeBooks.map(book => {
-        const isZh = currentLang === 'zh';
+        const isZh = !isEnglishUI();
         const bookTitle = isZh ? book.title_zh : book.title_en;
-        const bookAuthor = isZh ? book.author_zh : book.author_en;
         const verse = isZh ? book.cover_verse_zh : book.cover_verse_en;
         const verseRef = book.cover_verse_ref || '';
-        const titleRows = splitTitle(bookTitle);
-        const coverImg = book.id === 'fake-god' ? '/image/golden_calf.png' : '';
+        const accentWord = isZh ? (book.accent_word_zh || '') : (book.accent_word_en || '');
+        const titleRows = splitTitle(bookTitle, accentWord);
+        const coverImg = book.cover_image || (book.id === 'fake-god' ? '/image/golden_calf.png' : '');
+        const eyebrowRaw = isZh ? (book.eyebrow_zh || '写给教牧|传道人|教会领袖') : (book.eyebrow_en || 'For pastors|preachers|church leaders');
+        const eyebrowParts = eyebrowRaw.split('|').map(s => s.trim()).filter(Boolean);
+        const subtitle = isZh ? (book.subtitle_zh || '') : (book.subtitle_en || '');
         return `
           <a class="book-card" href="/books/${book.slug}/">
             ${coverImg ? `<img class="book-card-img" src="${coverImg}" alt="" />` : ''}
-            <div class="book-card-eyebrow">
-              <span>${isZh ? '写给教牧' : 'For pastors'}</span>
-              <span class="dot"></span>
-              <span>${isZh ? '传道人' : 'preachers'}</span>
-              <span class="dot"></span>
-              <span>${isZh ? '教会领袖' : 'church leaders'}</span>
-            </div>
+            ${eyebrowParts.length ? `<div class="book-card-eyebrow">${eyebrowParts.map(p => `<span>${p}</span>`).join('<span class="dot"></span>')}</div>` : ''}
             <div class="book-card-title">
-              <span class="row">${titleRows[0]}</span>
-              <span class="row">${titleRows[1]}</span>
-              <span class="row">${titleRows[2]}</span>
+              <span class="row">${titleRows[0] || ''}</span>
+              <span class="row">${titleRows[1] || ''}</span>
+              <span class="row">${titleRows[2] || ''}</span>
             </div>
             <div class="book-card-rule"></div>
-            <p class="book-card-subtitle">${isZh ? '一面镜子' : 'A Mirror'}</p>
+            ${subtitle ? `<p class="book-card-subtitle">${subtitle}</p>` : ''}
             <blockquote class="book-card-verse">
               ${verseRef ? `<span class="ref">— ${verseRef}</span>` : ''}${verse || ''}
             </blockquote>
@@ -683,20 +828,27 @@
       bookMeta = await fetchBookMeta();
       if (bookMeta) applyBookMeta(bookMeta);
 
+      // Resolve saved variant for this specific book
+      const savedVariant = localStorage.getItem('ebook-variant-' + currentBook)
+        || (currentBook === 'fake-god' ? localStorage.getItem('ebook-lang') : null);
+      if (savedVariant && bookVariants.some(v => v.code === savedVariant)) {
+        currentLang = savedVariant;
+      } else {
+        currentLang = bookVariants[0]?.code || 'zh';
+      }
+      document.body.dataset.book = bookMeta?.id || currentBook;
+      document.body.dataset.variant = currentLang;
+
       chapters = await fetchChaptersList();
+      const coverOpenBtn = document.querySelector('.cover-open');
+      if (coverOpenBtn && chapters.length > 0) {
+        coverOpenBtn.dataset.chapter = chapters[0].id;
+      }
+
+      renderVariantControls();
       renderToc();
       updateUILanguage();
       updateFontButtons();
-      // Restore language if saved as EN
-      if (currentLang === 'en') {
-        if (segLang) {
-          segLang.querySelectorAll('button').forEach(x => x.classList.remove('is-on'));
-          const enBtn = segLang.querySelector('button[data-lang="en"]');
-          if (enBtn) enBtn.classList.add('is-on');
-        }
-        updateCoverLangSwap();
-        updateUILanguage();
-      }
     } catch (err) {
       console.error('[INIT] Failed to load chapters from API:', err);
       // Fallback: show error in TOC area
@@ -707,27 +859,40 @@
 
   /* ───── Apply book metadata to cover ───── */
   function applyBookMeta(meta) {
-    // Override i18n cover strings with DB data
-    if (meta.title_zh) i18n.zh.coverTitle = splitTitle(meta.title_zh);
-    if (meta.title_en) i18n.en.coverTitle = splitTitle(meta.title_en);
+    bookVariants = parseVariants(meta);
+    if (meta.title_zh) i18n.zh.coverTitle = splitTitle(meta.title_zh, meta.accent_word_zh);
+    if (meta.title_en) i18n.en.coverTitle = splitTitle(meta.title_en, meta.accent_word_en);
     if (meta.author_zh) i18n.zh.coverAuthor = meta.author_zh;
     if (meta.author_en) i18n.en.coverAuthor = meta.author_en;
+    if (meta.subtitle_zh) i18n.zh.coverSubtitle = meta.subtitle_zh;
+    if (meta.subtitle_en) i18n.en.coverSubtitle = meta.subtitle_en;
+    if (meta.eyebrow_zh) i18n.zh.coverAudience = meta.eyebrow_zh.split('|').map(s => s.trim()).filter(Boolean);
+    if (meta.eyebrow_en) i18n.en.coverAudience = meta.eyebrow_en.split('|').map(s => s.trim()).filter(Boolean);
     if (meta.cover_verse_zh) i18n.zh.coverVerse = meta.cover_verse_zh;
     if (meta.cover_verse_en) i18n.en.coverVerse = meta.cover_verse_en;
-    if (meta.cover_verse_ref) {
-      i18n.zh.coverVerseRef = meta.cover_verse_ref;
-      i18n.en.coverVerseRef = meta.cover_verse_ref;
+    if (meta.cover_verse_ref !== undefined) {
+      i18n.zh.coverVerseRef = meta.cover_verse_ref || '';
+      i18n.en.coverVerseRef = meta.cover_verse_ref || '';
     }
+    if (meta.cover_image !== undefined) {
+      i18n.zh.coverImage = meta.cover_image || '';
+      i18n.en.coverImage = meta.cover_image || '';
+    }
+    if (meta.volume_label) {
+      i18n.zh.coverVol = meta.volume_label;
+      i18n.en.coverVol = meta.volume_label;
+    }
+    if (meta.edition_year_zh) i18n.zh.coverYear = meta.edition_year_zh;
+    if (meta.edition_year_en) i18n.en.coverYear = meta.edition_year_en;
+    document.title = isEnglishUI() ? (meta.title_en || meta.title_zh) : (meta.title_zh || meta.title_en);
   }
 
-  function splitTitle(title) {
-    // Try to split a title into 3 rows for cover display
-    // Accent key words: 侍奉 (zh) or Serving (en)
+  function splitTitle(title, accentWord) {
+    // Split a title into up to 3 rows for cover display
     const isCJK = /[\u4e00-\u9fff]/.test(title);
 
     let rows;
     if (isCJK) {
-      // Character-count split for Chinese
       const len = title.length;
       if (len <= 6) { rows = [title, '', '']; }
       else if (len <= 12) {
@@ -738,7 +903,6 @@
         rows = [title.slice(0, third), title.slice(third, third * 2), title.slice(third * 2)];
       }
     } else {
-      // Word-aware split for English/Latin — never break mid-word
       const words = title.split(' ');
       if (words.length <= 2) { rows = [title, '', '']; }
       else {
@@ -753,8 +917,7 @@
       }
     }
 
-    // Accent the key word in whichever row contains it
-    const accentWords = ['侍奉', 'Serving', 'serving'];
+    const accentWords = [accentWord, '侍奉', 'Serving', 'serving'].filter(Boolean);
     for (const w of accentWords) {
       for (let i = 0; i < rows.length; i++) {
         const idx = rows[i].indexOf(w);
@@ -1007,7 +1170,7 @@ body { font-family: "Noto Serif SC","Cormorant Garamond",serif; background:#f4ef
   </div>
   <div class="footer">
     <div class="author">— 颜志鸿 · Gan Zhi Hong</div>
-    <div class="book">《原来我们都在侍奉假神》</div>
+    <div class="book">《${getBookDisplayTitle()}》</div>
   </div>
 </div>
 </body>
@@ -1058,6 +1221,9 @@ body { font-family: "Noto Serif SC","Cormorant Garamond",serif; background:#f4ef
 
   if (!form || !list) return;
 
+  const mBook = window.location.pathname.match(/^\/books\/([^/]+)/);
+  const reviewBookId = mBook ? mBook[1] : 'fake-god';
+
   loadReviews();
 
   form.addEventListener('submit', async (e) => {
@@ -1071,6 +1237,7 @@ body { font-family: "Noto Serif SC","Cormorant Garamond",serif; background:#f4ef
       role_church: document.getElementById('reviewRole').value.trim() || null,
       comment: comment,
       contact: document.getElementById('reviewContact').value.trim() || null,
+      book_id: reviewBookId,
     };
     try {
       const res = await fetch('/api/reviews', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
@@ -1090,7 +1257,7 @@ body { font-family: "Noto Serif SC","Cormorant Garamond",serif; background:#f4ef
 
   async function loadReviews() {
     try {
-      const res = await fetch('/api/reviews');
+      const res = await fetch(`/api/reviews?book_id=${encodeURIComponent(reviewBookId)}`);
       const reviews = await res.json();
       if (!reviews.length) { list.innerHTML = '<p class="reviews-empty">暂无回应。</p>'; return; }
       list.innerHTML = reviews.map(r => `

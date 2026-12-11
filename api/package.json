@@ -7,7 +7,9 @@
     "start": "node server.js",
     "dev": "node --watch server.js",
     "db:migrate": "node db/migrate.js",
-    "db:seed": "node db/seed.js"
+    "db:seed": "node db/seed.js",
+    "db:migrate:afterlife": "node db/migrate-afterlife.js",
+    "db:seed:afterlife": "node db/seed-afterlife.js"
   },
   "dependencies": {
     "cors": "2.8.5",
