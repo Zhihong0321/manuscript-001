@@ -12,6 +12,79 @@
   let currentChapterIdx = 0;
   let chapterCache = {}; // cache fetched content: { 'fake-god:zh:ch1': {...}, ... }
   let userPickedFontSize = false;
+  let isRestoringScroll = false;
+  let hasCoverBookmark = false;
+
+  function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+
+  function getBookmark(bookId) {
+    if (!bookId) return null;
+    try {
+      const raw = lsGet('ebook-bookmark-' + bookId);
+      return raw ? JSON.parse(raw) : null;
+    } catch (e) { return null; }
+  }
+
+  function getLastRead() {
+    try {
+      const raw = lsGet('ebook-last-read');
+      return raw ? JSON.parse(raw) : null;
+    } catch (e) { return null; }
+  }
+
+  function findVisibleAnchor() {
+    if (!readerArticle || window.scrollY <= 80) return null;
+    const els = readerArticle.querySelectorAll('.af-case[id], section[id]');
+    let lastId = null;
+    for (let i = 0; i < els.length; i++) {
+      const rect = els[i].getBoundingClientRect();
+      if (rect.top <= 120) lastId = els[i].id;
+      else break;
+    }
+    return lastId;
+  }
+
+  function saveBookmark() {
+    if (isRestoringScroll || document.body.dataset.current !== 'reader') return;
+    if (!currentBook || !chapters.length) return;
+    const ch = chapters[currentChapterIdx];
+    if (!ch || ch.id === 'support' || ch.id.endsWith('-support')) return;
+    const h = document.documentElement;
+    const max = h.scrollHeight - h.clientHeight;
+    const scrollRatio = max > 0 ? Math.min(1, Math.max(0, h.scrollTop / max)) : 0;
+    const anchorId = findVisibleAnchor();
+    const slug = bookMeta?.slug || currentBook;
+    const payload = {
+      bookId: bookMeta?.id || currentBook,
+      slug,
+      chapterId: ch.id,
+      chapterTitle: ch.title || '',
+      scrollRatio: Math.round(scrollRatio * 10000) / 10000,
+      anchorId,
+      variant: currentLang,
+      updatedAt: Date.now(),
+    };
+    lsSet('ebook-bookmark-' + currentBook, JSON.stringify(payload));
+    if (slug && slug !== currentBook) lsSet('ebook-bookmark-' + slug, JSON.stringify(payload));
+    lsSet('ebook-last-read', JSON.stringify({
+      bookId: payload.bookId,
+      slug,
+      chapterId: ch.id,
+      chapterTitle: ch.title || '',
+      updatedAt: payload.updatedAt,
+    }));
+  }
+
+  let toastTimer = null;
+  function showResumeToast(text) {
+    const el = document.getElementById('resumeToast');
+    if (!el || !text) return;
+    el.textContent = text;
+    el.classList.add('is-visible');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('is-visible'), 3200);
+  }
 
   function detectBookId() {
     const m = window.location.pathname.match(/^\/books\/([^/]+)/);
@@ -36,8 +109,8 @@
   const i18n = {
     zh: {
       storeTitle: '书　房', storeSubtitle: '著作与灵修读物',
-      storeOpen: '翻 开', storeLoading: '加载中…',
-      openBook: '翻 开 此 书', viewToc: '查 看 目 录', tocLabel: 'CONTENTS',
+      storeOpen: '翻 开', storeContinue: '继 续 阅 读', storeLoading: '加载中…',
+      openBook: '翻 开 此 书', continueBook: '继 续 阅 读', viewToc: '查 看 目 录', tocLabel: 'CONTENTS',
       tocTitle: '目　　录', prevChapter: '← 上 一 章', nextChapter: '下 一 章 →',
       signoff: '章 · 终', settingsTitle: '阅 读 设 置', fontSize: '字 号',
       lineHeight: '行 距', theme: '主 题', lang: '语 言',
@@ -60,8 +133,8 @@
     },
     en: {
       storeTitle: 'Library', storeSubtitle: 'Works & Devotional Reads',
-      storeOpen: 'OPEN', storeLoading: 'Loading…',
-      openBook: 'OPEN BOOK', viewToc: 'TABLE OF CONTENTS', tocLabel: 'CONTENTS',
+      storeOpen: 'OPEN', storeContinue: 'CONTINUE', storeLoading: 'Loading…',
+      openBook: 'OPEN BOOK', continueBook: 'CONTINUE READING', viewToc: 'TABLE OF CONTENTS', tocLabel: 'CONTENTS',
       tocTitle: 'Contents', prevChapter: '← PREV', nextChapter: 'NEXT →',
       signoff: '— END —', settingsTitle: 'READING SETTINGS', fontSize: 'Size',
       lineHeight: 'Spacing', theme: 'Theme', lang: 'Lang',
@@ -126,22 +199,22 @@
   const readerArticle = document.querySelector('#view-reader .reader');
 
   /* ───── view routing ───── */
-  function go(name, chapterId, anchorId) {
+  function go(name, chapterId, anchorId, restoreOpts) {
     if (name === 'reader') {
-      loadChapter(chapterId || chapters[currentChapterIdx]?.id || chapters[0]?.id || 'preface', anchorId);
+      loadChapter(chapterId || chapters[currentChapterIdx]?.id || chapters[0]?.id || 'preface', anchorId, restoreOpts);
     }
     if (name === 'store') {
-      // Navigate to root (store)
-      window.location.href = '/';
+      // Navigate to root (library) without triggering auto-resume redirect
+      window.location.href = '/?library=1';
       return;
     }
     Object.entries(views).forEach(([k, el]) => el.classList.toggle('is-active', k === name));
     document.body.dataset.current = name;
     progress.style.display = (name === 'reader') ? 'block' : 'none';
-    if (!anchorId) window.scrollTo({ top: 0, behavior: 'instant' });
+    if (!anchorId && !restoreOpts?.autoResume) window.scrollTo({ top: 0, behavior: 'instant' });
   }
 
-  async function loadChapter(chapterId, anchorId) {
+  async function loadChapter(chapterId, anchorId, restoreOpts) {
     const idx = chapters.findIndex(c => c.id === chapterId);
     if (idx === -1) return;
     currentChapterIdx = idx;
@@ -164,19 +237,55 @@
     if (tocItem) tocItem.classList.add('is-current');
 
     // Fetch content from API
+    isRestoringScroll = true;
     try {
       const data = await fetchChapterContent(chapterId);
       renderChapter(data, idx);
-      if (anchorId) {
+      if (restoreOpts?.autoResume) {
+        const applyRestore = () => {
+          if (anchorId) {
+            const targetEl = document.getElementById(anchorId);
+            if (targetEl) {
+              targetEl.scrollIntoView({ behavior: 'instant', block: 'start' });
+              return;
+            }
+          }
+          if (restoreOpts.scrollRatio > 0.01) {
+            const h = document.documentElement;
+            const max = h.scrollHeight - h.clientHeight;
+            if (max > 0) window.scrollTo({ top: Math.round(restoreOpts.scrollRatio * max), behavior: 'instant' });
+          } else {
+            window.scrollTo({ top: 0, behavior: 'instant' });
+          }
+        };
+        requestAnimationFrame(() => {
+          applyRestore();
+          // Re-apply once after lazy images settle if user hasn't manually scrolled yet
+          let userMoved = false;
+          const onFirstMove = () => { userMoved = true; };
+          window.addEventListener('wheel', onFirstMove, { once: true, passive: true });
+          window.addEventListener('touchstart', onFirstMove, { once: true, passive: true });
+          setTimeout(() => {
+            if (!userMoved && document.body.dataset.current === 'reader') applyRestore();
+            isRestoringScroll = false;
+            saveBookmark();
+          }, 350);
+        });
+      } else if (anchorId) {
         requestAnimationFrame(() => {
           const targetEl = document.getElementById(anchorId);
           if (targetEl) targetEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
           else window.scrollTo({ top: 0, behavior: 'instant' });
+          isRestoringScroll = false;
+          saveBookmark();
         });
       } else {
         window.scrollTo({ top: 0, behavior: 'instant' });
+        isRestoringScroll = false;
+        saveBookmark();
       }
     } catch (err) {
+      isRestoringScroll = false;
       console.error('[LOAD]', err);
       renderChapterPlaceholder(ch, idx);
     }
@@ -343,15 +452,19 @@
     };
     const pn = partNames[uiLangKey()] || partNames.zh;
 
+    const bmId = getBookmark(currentBook)?.chapterId;
+    const bmLabel = isEnglishUI() ? 'Last read' : '上次读到';
     let html = '';
     for (const g of groupOrder) {
       const label = pn[g] || groups[g][0]?.part_label || g;
       html += `<div class="toc-part"><div class="toc-part-head"><span class="toc-part-title">${label}</span></div><ul class="toc-list">`;
       for (const ch of groups[g]) {
-        html += `<li class="toc-item" data-goto="reader" data-chapter="${ch.id}">
+        const isBm = ch.id === bmId;
+        html += `<li class="toc-item${isBm ? ' is-bookmark' : ''}" data-goto="reader" data-chapter="${ch.id}">
           <div class="toc-row">
             <span class="toc-num">${ch.chapter_num || '·'}</span>
             <span class="toc-name">${ch.title}</span>
+            ${isBm ? `<span class="toc-bookmark">${bmLabel}</span>` : ''}
             ${ch.page_num ? `<span class="toc-page">${ch.page_num}</span>` : ''}
           </div>
           ${ch.subtitle ? `<div class="toc-sub">${ch.subtitle}</div>` : ''}
@@ -384,7 +497,7 @@
 
     const coverOpen = document.querySelector('.cover-open span:first-child');
     const coverToc = document.querySelector('.cover-toc-link');
-    if (coverOpen) coverOpen.textContent = t('openBook');
+    if (coverOpen) coverOpen.textContent = hasCoverBookmark ? t('continueBook') : t('openBook');
     if (coverToc) coverToc.textContent = t('viewToc');
 
     const coverSub = document.querySelector('.cover-subtitle');
@@ -454,16 +567,23 @@
     if (views[target]) go(target, chapterId, anchorId);
   });
 
-  /* ───── Reading progress bar ───── */
+  /* ───── Reading progress bar & bookmark auto-save ───── */
   const bar = document.getElementById('progressBar');
+  let bmSaveTimer = null;
   function updateProgress() {
     if (document.body.dataset.current !== 'reader') return;
     const h = document.documentElement;
     const max = h.scrollHeight - h.clientHeight;
     const p = max > 0 ? (h.scrollTop / max) * 100 : 0;
     bar.style.width = p + '%';
+    clearTimeout(bmSaveTimer);
+    bmSaveTimer = setTimeout(saveBookmark, 400);
   }
   document.addEventListener('scroll', updateProgress, { passive: true });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') saveBookmark();
+  });
+  window.addEventListener('pagehide', saveBookmark);
 
   /* ───── Settings drawer ───── */
   const drawer = document.getElementById('drawer');
@@ -509,8 +629,10 @@
   if (segFont) segFont.addEventListener('click', (e) => {
     const b = e.target.closest('button'); if (!b) return;
     userPickedFontSize = true;
-    segFont.querySelectorAll('button').forEach(x => x.classList.remove('is-on'));
+    const btns = Array.from(segFont.querySelectorAll('button'));
+    btns.forEach(x => x.classList.remove('is-on'));
     b.classList.add('is-on');
+    lsSet('ebook-fs-idx', String(btns.indexOf(b)));
     document.documentElement.style.setProperty('--reader-fs', b.dataset.fs + 'px');
   });
 
@@ -520,20 +642,51 @@
     const b = e.target.closest('button'); if (!b) return;
     segLine.querySelectorAll('button').forEach(x => x.classList.remove('is-on'));
     b.classList.add('is-on');
+    lsSet('ebook-lh', b.dataset.lh);
     document.documentElement.style.setProperty('--reader-lh', b.dataset.lh);
   });
 
   /* ───── Theme ───── */
   const segTheme = document.getElementById('segTheme');
+  function applyTheme(theme) {
+    if (theme === 'night') document.documentElement.setAttribute('data-theme', 'night');
+    else if (theme === 'day') document.documentElement.setAttribute('data-theme', 'day');
+    else document.documentElement.removeAttribute('data-theme');
+    if (segTheme) {
+      segTheme.querySelectorAll('button').forEach(x => x.classList.toggle('is-on', x.dataset.theme === theme));
+    }
+  }
   if (segTheme) segTheme.addEventListener('click', (e) => {
     const b = e.target.closest('button'); if (!b) return;
-    segTheme.querySelectorAll('button').forEach(x => x.classList.remove('is-on'));
-    b.classList.add('is-on');
     const theme = b.dataset.theme;
-    if (theme === 'night') document.documentElement.setAttribute('data-theme','night');
-    else if (theme === 'day') document.documentElement.setAttribute('data-theme','day');
-    else document.documentElement.removeAttribute('data-theme');
+    lsSet('ebook-theme', theme);
+    applyTheme(theme);
   });
+
+  function restoreReaderSettings() {
+    const savedTheme = lsGet('ebook-theme');
+    if (savedTheme) applyTheme(savedTheme);
+    const savedLh = lsGet('ebook-lh');
+    if (savedLh && segLine) {
+      const btn = segLine.querySelector(`button[data-lh="${savedLh}"]`);
+      if (btn) {
+        segLine.querySelectorAll('button').forEach(x => x.classList.remove('is-on'));
+        btn.classList.add('is-on');
+        document.documentElement.style.setProperty('--reader-lh', savedLh);
+      }
+    }
+    const savedFsIdx = lsGet('ebook-fs-idx');
+    if (savedFsIdx !== null && segFont) {
+      const btns = segFont.querySelectorAll('button');
+      const idx = parseInt(savedFsIdx, 10);
+      if (btns[idx]) {
+        userPickedFontSize = true;
+        btns.forEach(x => x.classList.remove('is-on'));
+        btns[idx].classList.add('is-on');
+      }
+    }
+  }
+  restoreReaderSettings();
 
   /* ───── Language / Edition variant toggle ───── */
   const segLang = document.getElementById('segLang');
@@ -736,6 +889,29 @@
   }
 
   async function initStore() {
+    const params = new URLSearchParams(window.location.search);
+    const isLibraryExplicit = params.get('library') === '1';
+    const isPaymentReturn = params.has('thanks') || params.has('cancelled');
+    const isFromBook = document.referrer && document.referrer.startsWith(window.location.origin + '/books/');
+
+    if (isLibraryExplicit) {
+      window.history.replaceState({}, '', '/');
+    }
+
+    // Load books list first so we only auto-redirect to a published book
+    try {
+      const res = await fetch(`${API_BASE}/books`);
+      if (res.ok) storeBooks = await res.json();
+    } catch (e) { /* renderStore handles fallback */ }
+
+    if (!isLibraryExplicit && !isPaymentReturn && !isFromBook) {
+      const last = getLastRead();
+      if (last && last.slug && storeBooks.some(b => b.slug === last.slug || b.id === last.bookId)) {
+        window.location.replace('/books/' + encodeURIComponent(last.slug) + '/');
+        return;
+      }
+    }
+
     // Show store view
     Object.entries(views).forEach(([k, el]) => el.classList.toggle('is-active', k === 'store'));
     document.body.dataset.current = 'store';
@@ -791,6 +967,11 @@
         const eyebrowRaw = isZh ? (book.eyebrow_zh || '写给教牧|传道人|教会领袖') : (book.eyebrow_en || 'For pastors|preachers|church leaders');
         const eyebrowParts = eyebrowRaw.split('|').map(s => s.trim()).filter(Boolean);
         const subtitle = isZh ? (book.subtitle_zh || '') : (book.subtitle_en || '');
+        const bm = getBookmark(book.slug) || getBookmark(book.id);
+        const ctaLabel = bm ? t('storeContinue') : t('storeOpen');
+        const bmHtml = bm && bm.chapterTitle
+          ? `<div class="book-card-bookmark">${isZh ? '上次读到：' : 'Last read: '}${bm.chapterTitle}</div>`
+          : '';
         return `
           <a class="book-card" href="/books/${book.slug}/">
             ${coverImg ? `<img class="book-card-img" src="${coverImg}" alt="" />` : ''}
@@ -805,8 +986,9 @@
             <blockquote class="book-card-verse">
               ${verseRef ? `<span class="ref">— ${verseRef}</span>` : ''}${verse || ''}
             </blockquote>
+            ${bmHtml}
             <div class="book-card-cta">
-              <span>${t('storeOpen')}</span>
+              <span>${ctaLabel}</span>
               <span class="arrow">→</span>
             </div>
           </a>
@@ -840,15 +1022,27 @@
       document.body.dataset.variant = currentLang;
 
       chapters = await fetchChaptersList();
+      const bm = getBookmark(currentBook) || getBookmark(bookMeta?.id);
+      const bmCh = bm ? chapters.find(c => c.id === bm.chapterId) : null;
+      hasCoverBookmark = !!bmCh;
+
       const coverOpenBtn = document.querySelector('.cover-open');
       if (coverOpenBtn && chapters.length > 0) {
-        coverOpenBtn.dataset.chapter = chapters[0].id;
+        coverOpenBtn.dataset.chapter = bmCh ? bmCh.id : chapters[0].id;
       }
 
       renderVariantControls();
       renderToc();
       updateUILanguage();
       updateFontButtons();
+
+      // Auto-resume last read chapter & scroll position unless user asked for cover or returned from Stripe
+      const params = new URLSearchParams(window.location.search);
+      const skipAutoResume = params.get('cover') === '1' || params.has('thanks') || params.has('cancelled');
+      if (bmCh && !skipAutoResume) {
+        go('reader', bmCh.id, bm.anchorId || null, { autoResume: true, scrollRatio: bm.scrollRatio || 0 });
+        showResumeToast(isEnglishUI() ? `Resumed: ${bmCh.title}` : `已回到上次阅读：${bmCh.title}`);
+      }
     } catch (err) {
       console.error('[INIT] Failed to load chapters from API:', err);
       // Fallback: show error in TOC area
