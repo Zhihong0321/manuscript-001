@@ -1,20 +1,23 @@
 # -*- coding: utf-8 -*-
 """Build static image assets and chapter JSON for 《死后的科学》 (afterlife) in manuscript-001.
 
-Reads source manuscripts and visual assets from the parent workspace (read-only):
+Single-Source-of-Truth build — reads ONLY primary source files (zero dependency on legacy HTMLs):
   - 50-manuscript/死后的科学-全书四部分.md (原版 / lang='zh')
   - 50-manuscript/死后的科学-长辈版.md (简易阅读版·长辈版 / lang='zh-easy')
-  - 50-manuscript/死后的科学-附录-参考人物书目与论文.html
-  - 40-visual/制作/输出/<CID>-整页.html
+  - 50-manuscript/书架上的观察.md
+  - 40-visual/制作/案例/<CID>/{art.png, case.json, diagram.json}
+  - 40-visual/制作/diagram_config.json
+  - 40-visual/制作/glossary_data.json + glossary-images/
+  - 40-visual/制作/章节插画/P*-*/art.png (via Markdown links)
   - 40-visual/cover/cover-zh-heartbeat-author-2048x3072.png
 
 Outputs inside manuscript-001/:
   - image/afterlife/cover.jpg
-  - image/afterlife/media/<hash>.<ext>
+  - image/afterlife/media/<hash>.<ext>  (cleanly rebuilt each run, zero orphan images)
   - api/db/afterlife-data.json
 """
-import hashlib
 import base64
+import hashlib
 import html as html_lib
 import io
 import json
@@ -33,13 +36,15 @@ sys.path.insert(0, VISUAL_MAKE_DIR)
 import dual_mode as dm
 import build_parts as bp
 import build_book as bb
+import build_page as bpg
+import build_glossary as bg
+import make_diagram as md
 
 FULL_MD_PATH = os.path.join(PROJECT_ROOT, '50-manuscript', '死后的科学-全书四部分.md')
 ELDER_MD_PATH = os.path.join(PROJECT_ROOT, '50-manuscript', '死后的科学-长辈版.md')
-APPENDIX_HTML_PATH = os.path.join(PROJECT_ROOT, '50-manuscript', '死后的科学-附录-参考人物书目与论文.html')
 SHELF_FALLBACK_PATH = os.path.join(PROJECT_ROOT, '50-manuscript', '书架上的观察.md')
 COVER_SRC_PATH = os.path.join(PROJECT_ROOT, '40-visual', 'cover', 'cover-zh-heartbeat-author-2048x3072.png')
-CASE_PAGES_DIR = os.path.join(VISUAL_MAKE_DIR, '输出')
+CASES_DIR = os.path.join(VISUAL_MAKE_DIR, '案例')
 
 IMG_OUT_DIR = os.path.join(REPO_ROOT, 'image', 'afterlife')
 MEDIA_OUT_DIR = os.path.join(IMG_OUT_DIR, 'media')
@@ -49,10 +54,16 @@ JSON_OUT_PATH = os.path.join(REPO_ROOT, 'api', 'db', 'afterlife-data.json')
 saved_media = {}  # hash_key -> public_url
 
 
-def ensure_dirs():
+def ensure_dirs(clean_media=True):
     os.makedirs(IMG_OUT_DIR, exist_ok=True)
     os.makedirs(MEDIA_OUT_DIR, exist_ok=True)
     os.makedirs(os.path.dirname(JSON_OUT_PATH), exist_ok=True)
+    if clean_media:
+        saved_media.clear()
+        for fn in os.listdir(MEDIA_OUT_DIR):
+            fp = os.path.join(MEDIA_OUT_DIR, fn)
+            if os.path.isfile(fp):
+                os.remove(fp)
 
 
 def build_cover():
@@ -114,7 +125,6 @@ def extract_and_rewrite_images(html_str):
         raw = base64.b64decode(b64_data)
         url = save_image_bytes(raw, mime_sub)
         attrs = (pre + ' ' + post).strip()
-        # Ensure lazy loading
         if 'loading=' not in attrs:
             attrs = 'loading="lazy" ' + attrs
         if 'decoding=' not in attrs:
@@ -127,7 +137,6 @@ def extract_and_rewrite_images(html_str):
 
 def rewrite_case_xrefs(html_str, cid_to_ring_chapter):
     """Convert any href to #case-CID or 死后的科学-第二部分-案例.html#... into SPA data-goto links."""
-    # Case links like href="死后的科学-第二部分-案例.html#case-A-1" or href="#case-A-1"
     def _case_repl(m):
         prefix = m.group(1)
         cid = m.group(2)
@@ -140,7 +149,6 @@ def rewrite_case_xrefs(html_str, cid_to_ring_chapter):
         html_str,
     )
 
-    # Other part/section links from Appendix or cross-part prose
     part_map = {
         '死后的科学-第一部分-开篇.html': ('af-part1', ''),
         '死后的科学-第三部分-门后看见了什么.html': ('af-part3', ''),
@@ -169,46 +177,63 @@ def render_guide(md_guide):
 
 def render_part1(md_p1, is_easy=False):
     secs = bp.render_part1_elder_sections(md_p1) if is_easy else bp.render_part1_full_sections(md_p1)
-    # In Part 1, avoid linking case codes to Part 2 HTML file; rewrite if any appear
     return '<div class="af-content">\n' + '\n'.join(f'<section class="af-sec">{s}</section>' for s in secs) + '\n</div>'
 
 
-def render_case_single(num, cid, case_obj, is_elder, cid_to_ring_chapter):
-    page_path = os.path.join(CASE_PAGES_DIR, f'{cid}-整页.html')
-    with open(page_path, encoding='utf-8') as f:
-        page = f.read()
-    m = re.search(r'<body>(.*)</body>', page, re.S)
-    if not m:
-        raise ValueError(f'Missing <body> in {page_path}')
-    body = m.group(1).strip()
+def render_case_single(num, cid, case_obj, is_elder, cid_to_ring_chapter, diagram_config):
+    case_dir = os.path.join(CASES_DIR, cid)
+    case_json_path = os.path.join(case_dir, 'case.json')
+    with open(case_json_path, encoding='utf-8') as f:
+        case_json = json.load(f)
 
-    # Replace <p class="tag">...</p> and <h1>...</h1> for elder edition
+    parts = []
+
+    # 1. Hero illustration directly from 40-visual/制作/案例/<CID>/art.png
+    art_path = os.path.join(case_dir, 'art.png')
+    if os.path.isfile(art_path):
+        with open(art_path, 'rb') as f:
+            art_bytes = f.read()
+        art_url = save_image_bytes(art_bytes, 'png')
+        art_alt = html_lib.escape(case_json.get('art_alt', ''), quote=True)
+        art_cap = html_lib.escape(case_json.get('art_caption', ''), quote=False)
+        parts.append(
+            f'<div class="hero">'
+            f'<img loading="lazy" decoding="async" alt="{art_alt}" src="{art_url}">'
+            f'<div class="cap">{art_cap}</div>'
+            f'</div>'
+        )
+
+    # 2. Header
     if is_elder:
-        body = re.sub(
-            r'(<p class="tag">).*?(</p>)',
-            lambda mt: f'{mt.group(1)}第 {num} 案{mt.group(2)}',
-            body,
-            count=1,
-            flags=re.S,
-        )
-        body = re.sub(
-            r'(<h1>).*?(</h1>)',
-            lambda mt: f'{mt.group(1)}{dm.inline_md(case_obj["title"])}{mt.group(2)}',
-            body,
-            count=1,
-            flags=re.S,
-        )
-
-    col_html = bb.render_case_col(case_obj, is_elder=is_elder)
-    body = re.sub(
-        r'<article>.*?</article>',
-        lambda _ma: f'<article id="case-art-{cid}">\n{col_html}\n</article>',
-        body,
-        count=1,
-        flags=re.S,
+        tag_html = f'第 {num} 案'
+        title_html = dm.inline_md(case_obj['title'])
+    else:
+        ring_txt = html_lib.escape(case_json.get('ring', ''), quote=False)
+        cid_esc = html_lib.escape(cid, quote=False)
+        tag_html = f'{ring_txt} · {cid_esc}' if ring_txt else cid_esc
+        title_html = html_lib.escape(case_json.get('title') or case_obj['title'], quote=False)
+    sub_html = html_lib.escape(case_json.get('subtitle', ''), quote=False)
+    parts.append(
+        f'<div class="head"><p class="tag">{tag_html}</p><h1>{title_html}</h1><p class="sub">{sub_html}</p></div>'
     )
-    body = extract_and_rewrite_images(body)
-    body = rewrite_case_xrefs(body, cid_to_ring_chapter)
+
+    # 3. Mobile-first relationship card directly from diagram.json + diagram_config.json
+    diag_html = md.render_diagram_html(cid, config=diagram_config)
+    if diag_html:
+        who_h = html_lib.escape(case_json.get('who_heading') or '这件事里有哪些人', quote=False)
+        parts.append(f'<section class="who"><div class="in"><h3>{who_h}</h3>\n{diag_html}</div></section>')
+
+    # 4. Narrative body
+    col_html = bb.render_case_col(case_obj, is_elder=is_elder)
+    parts.append(f'<article id="case-art-{cid}">\n{col_html}\n</article>')
+
+    # 5. Credit footer directly from case.json + glossary-images
+    bpg.warnings.clear()
+    foot_open, foot_close = bpg.footer_block(case_json)
+    footer_html = extract_and_rewrite_images(f'{foot_open}\n{foot_close}')
+    parts.append(footer_html)
+
+    body = rewrite_case_xrefs('\n'.join(parts), cid_to_ring_chapter)
     return f'<section class="af-case" id="case-{cid}">\n{body}\n</section>'
 
 
@@ -228,7 +253,6 @@ def render_part2_intro(p2_data, is_elder, cid_to_ring_chapter):
     if sh_html:
         parts.append(f'<section class="af-shelf" id="shelf">\n{sh_html}\n</section>')
 
-    # Build 91-case quick index linking to each ring chapter + case anchor
     toc_blocks = []
     count = 0
     for ring_idx, (r_title, _r_lead, r_cids) in enumerate(p2_data['rings'], 1):
@@ -268,7 +292,7 @@ def render_part2_intro(p2_data, is_elder, cid_to_ring_chapter):
     return rewrite_case_xrefs(out, cid_to_ring_chapter)
 
 
-def render_ring_chapter(ring_idx, ring_tuple, cases_dict, ring_summary, start_num, is_elder, cid_to_ring_chapter):
+def render_ring_chapter(ring_idx, ring_tuple, cases_dict, ring_summary, start_num, is_elder, cid_to_ring_chapter, diagram_config):
     r_title, r_lead, r_cids = ring_tuple
     chunks = [
         f'<section class="af-ring" id="ring-{ring_idx}"><div class="in">\n'
@@ -279,7 +303,7 @@ def render_ring_chapter(ring_idx, ring_tuple, cases_dict, ring_summary, start_nu
     num = start_num
     for cid in r_cids:
         num += 1
-        chunks.append(render_case_single(f'{num:02d}', cid, cases_dict[cid], is_elder, cid_to_ring_chapter))
+        chunks.append(render_case_single(f'{num:02d}', cid, cases_dict[cid], is_elder, cid_to_ring_chapter, diagram_config))
 
     if ring_summary:
         rs_html = bb.render_ring_summary_inner(ring_summary, xref=(not is_elder))
@@ -360,7 +384,6 @@ def render_part4(md_p4, elder_p4_md, is_elder):
     mt, mb = sec['meaning']
     chunks.append(f'<section class="af-sec" id="p4-meaning"><h2>{dm.inline_md(mt)}</h2>\n{mb}</section>')
 
-    # Include 附：给送书的孩子 (from elder manuscript)
     e_sec = bp.parse_part4(elder_p4_md) if not is_elder else sec
     if 'children' in e_sec:
         ct, cb = e_sec['children']
@@ -370,24 +393,18 @@ def render_part4(md_p4, elder_p4_md, is_elder):
     return '<div class="af-content">\n' + '\n'.join(chunks) + '\n</div>'
 
 
-def render_appendix(cid_to_ring_chapter, is_elder):
-    raw = open(APPENDIX_HTML_PATH, encoding='utf-8').read()
-    m_hero = re.search(r'(<div class="gl-stats">.*?</div>)', raw, re.S)
-    m_ctrl = re.search(r'(<div class="gl-controls">.*?</div>\s*</div>\s*</div>)', raw, re.S)
-    # More exact extraction: between <div class="gl-controls"> and <main class="gl-wrap">
-    ctrl_start = raw.find('<div class="gl-controls">')
-    main_start = raw.find('<main class="gl-wrap">')
-    main_end = raw.find('</main>')
-    assert ctrl_start != -1 and main_start != -1 and main_end != -1, 'Missing appendix markers'
-    stats_html = m_hero.group(1) if m_hero else ''
-    ctrl_html = raw[ctrl_start:main_start].strip()
-    main_html = raw[main_start:main_end + len('</main>')].strip()
-
+def render_appendix(cid_to_ring_chapter, is_elder, appendix_parts):
     note_html = (
         '<div class="quote"><p>本附录供有需要的读者或子女查对原文出处。平时阅读正文时不必逐条翻查。</p></div>\n'
         if is_elder else ''
     )
-    combined = f'<div class="af-content af-appendix">\n{note_html}{stats_html}\n{ctrl_html}\n{main_html}\n</div>'
+    combined = (
+        f'<div class="af-content af-appendix">\n'
+        f'{note_html}{appendix_parts["stats_html"]}\n'
+        f'{appendix_parts["ctrl_html"]}\n'
+        f'{appendix_parts["main_html"]}\n'
+        f'</div>'
+    )
     combined = extract_and_rewrite_images(combined)
     combined = rewrite_case_xrefs(combined, cid_to_ring_chapter)
     return combined
@@ -445,9 +462,12 @@ def render_support():
 
 def main():
     sys.stdout.reconfigure(encoding='utf-8')
-    ensure_dirs()
+    ensure_dirs(clean_media=True)
     cover_bytes = build_cover()
     print(f'[COVER] Saved cover.jpg ({cover_bytes // 1024} KB)')
+
+    diagram_config = md.load_config()
+    appendix_parts = bg.render_appendix_inner()
 
     full_md = open(FULL_MD_PATH, encoding='utf-8').read()
     elder_md = open(ELDER_MD_PATH, encoding='utf-8').read()
@@ -533,8 +553,8 @@ def main():
     for r_idx in range(1, 8):
         f_tuple = fp2['rings'][r_idx - 1]
         e_tuple = ep2['rings'][r_idx - 1]
-        f_html, f_num = render_ring_chapter(r_idx, f_tuple, fp2['cases'], fp2['ring_summaries'].get(r_idx), f_num, False, cid_to_ring_chapter)
-        e_html, e_num = render_ring_chapter(r_idx, e_tuple, ep2['cases'], ep2['ring_summaries'].get(r_idx), e_num, True, cid_to_ring_chapter)
+        f_html, f_num = render_ring_chapter(r_idx, f_tuple, fp2['cases'], fp2['ring_summaries'].get(r_idx), f_num, False, cid_to_ring_chapter, diagram_config)
+        e_html, e_num = render_ring_chapter(r_idx, e_tuple, ep2['cases'], ep2['ring_summaries'].get(r_idx), e_num, True, cid_to_ring_chapter, diagram_config)
         add_content(f'af-ring{r_idx}', 'zh', f_tuple[0], ring_subtitles_zh[r_idx - 1], '第二部分 · 案例（7 环 91 案）', f_html)
         add_content(f'af-ring{r_idx}', 'zh-easy', e_tuple[0], ring_subtitles_easy[r_idx - 1], '第二部分 · 九十一个真事', e_html)
 
@@ -553,8 +573,8 @@ def main():
     add_content('af-part4', 'zh-easy', '第四部分：结尾（含给送书的孩子）', '见过那一面的人后来怎样面对死亡，以及给父母和孩子的话。', '第四部分 · 结尾', render_part4(e_sec['p4'], e_sec['p4'], is_elder=True))
 
     # 14. af-appendix
-    add_content('af-appendix', 'zh', '附录：参考人物、书目与论文', '汇总全书实际引用的 87 位学者与作者、33 部专著、40 篇期刊论文与调查报告', '附录', render_appendix(cid_to_ring_chapter, is_elder=False))
-    add_content('af-appendix', 'zh-easy', '附录：参考人物、书目与论文', '供子女或读者核对原文出处：87 位学者、33 部专著与 40 篇期刊论文', '附录', render_appendix(cid_to_ring_chapter, is_elder=True))
+    add_content('af-appendix', 'zh', '附录：参考人物、书目与论文', '汇总全书实际引用的 87 位学者与作者、33 部专著、40 篇期刊论文与调查报告', '附录', render_appendix(cid_to_ring_chapter, is_elder=False, appendix_parts=appendix_parts))
+    add_content('af-appendix', 'zh-easy', '附录：参考人物、书目与论文', '供子女或读者核对原文出处：87 位学者、33 部专著与 40 篇期刊论文', '附录', render_appendix(cid_to_ring_chapter, is_elder=True, appendix_parts=appendix_parts))
 
     # 15. af-support
     sup_html = render_support()

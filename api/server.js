@@ -1,3 +1,6 @@
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
 const express = require('express');
 const { Pool } = require('pg');
 const helmet = require('helmet');
@@ -41,6 +44,107 @@ async function loadStripeMode(client) {
     }
   } catch (err) {
     console.error('[STRIPE] Failed to load mode from DB:', err.message);
+  }
+}
+
+// Auto-sync 《死后的科学》 content from bundled db/afterlife-data.json when hash changes
+async function syncAfterlifeFromFile(client) {
+  const dataPath = path.join(__dirname, 'db', 'afterlife-data.json');
+  if (!fs.existsSync(dataPath)) {
+    console.log('[AFTERLIFE-SYNC] No local afterlife-data.json, skipping');
+    return;
+  }
+  const rawBuf = fs.readFileSync(dataPath);
+  const hash = crypto.createHash('sha256').update(rawBuf).digest('hex');
+  const payload = JSON.parse(rawBuf.toString('utf-8'));
+  const { book, chapters, contents } = payload;
+  if (!book || !book.id || !Array.isArray(chapters) || !Array.isArray(contents)) {
+    throw new Error('[AFTERLIFE-SYNC] Invalid afterlife-data.json structure');
+  }
+
+  const savedRes = await client.query("SELECT value FROM settings WHERE key = 'afterlife_data_hash'");
+  const savedHash = savedRes.rows[0]?.value;
+  const cntRes = await client.query('SELECT COUNT(*)::int AS cnt FROM chapter_content WHERE book_id = $1', [book.id]);
+  const cnt = cntRes.rows[0]?.cnt || 0;
+
+  if (savedHash === hash && cnt === contents.length) {
+    console.log(`[AFTERLIFE-SYNC] Up to date (${hash.slice(0, 12)})`);
+    return;
+  }
+
+  await client.query('BEGIN');
+  try {
+    await client.query(
+      `INSERT INTO books (
+         id, slug, title_zh, title_en, author_zh, author_en, is_published, sort_order,
+         cover_verse_zh, cover_verse_en, cover_verse_ref,
+         subtitle_zh, subtitle_en, eyebrow_zh, eyebrow_en, cover_image,
+         volume_label, edition_year_zh, edition_year_en, accent_word_zh, accent_word_en, variants_json
+       )
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+       ON CONFLICT (id) DO UPDATE SET
+         slug            = EXCLUDED.slug,
+         title_zh        = EXCLUDED.title_zh,
+         title_en        = EXCLUDED.title_en,
+         author_zh       = EXCLUDED.author_zh,
+         author_en       = EXCLUDED.author_en,
+         is_published    = EXCLUDED.is_published,
+         sort_order      = EXCLUDED.sort_order,
+         cover_verse_zh  = EXCLUDED.cover_verse_zh,
+         cover_verse_en  = EXCLUDED.cover_verse_en,
+         cover_verse_ref = EXCLUDED.cover_verse_ref,
+         subtitle_zh     = EXCLUDED.subtitle_zh,
+         subtitle_en     = EXCLUDED.subtitle_en,
+         eyebrow_zh      = EXCLUDED.eyebrow_zh,
+         eyebrow_en      = EXCLUDED.eyebrow_en,
+         cover_image     = EXCLUDED.cover_image,
+         volume_label    = EXCLUDED.volume_label,
+         edition_year_zh = EXCLUDED.edition_year_zh,
+         edition_year_en = EXCLUDED.edition_year_en,
+         accent_word_zh  = EXCLUDED.accent_word_zh,
+         accent_word_en  = EXCLUDED.accent_word_en,
+         variants_json   = EXCLUDED.variants_json,
+         updated_at      = NOW()`,
+      [
+        book.id, book.slug, book.title_zh, book.title_en, book.author_zh, book.author_en,
+        book.is_published, book.sort_order, book.cover_verse_zh, book.cover_verse_en, book.cover_verse_ref,
+        book.subtitle_zh, book.subtitle_en, book.eyebrow_zh, book.eyebrow_en, book.cover_image,
+        book.volume_label, book.edition_year_zh, book.edition_year_en, book.accent_word_zh, book.accent_word_en,
+        book.variants_json,
+      ]
+    );
+
+    await client.query('DELETE FROM chapter_content WHERE book_id = $1', [book.id]);
+    await client.query('DELETE FROM chapters WHERE book_id = $1', [book.id]);
+
+    for (const ch of chapters) {
+      await client.query(
+        `INSERT INTO chapters (id, sort_order, chapter_num, part_group, page_num, book_id)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [ch.id, ch.sort_order, ch.chapter_num, ch.part_group, ch.page_num, book.id]
+      );
+    }
+
+    for (const item of contents) {
+      await client.query(
+        `INSERT INTO chapter_content (chapter_id, lang, title, subtitle, part_label, body_html, book_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [item.chapter_id, item.lang, item.title, item.subtitle || '', item.part_label || '', item.body_html, book.id]
+      );
+    }
+
+    await client.query(
+      `INSERT INTO settings (key, value, updated_at)
+       VALUES ('afterlife_data_hash', $1, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      [hash]
+    );
+
+    await client.query('COMMIT');
+    console.log(`[AFTERLIFE-SYNC] Synced ${chapters.length} chapters / ${contents.length} contents (${hash.slice(0, 12)})`);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
   }
 }
 
@@ -195,6 +299,8 @@ async function initDB() {
 
     // Load persisted stripe mode
     await loadStripeMode(client);
+    // Auto-sync bundled afterlife book data if changed
+    await syncAfterlifeFromFile(client);
   } finally {
     client.release();
   }

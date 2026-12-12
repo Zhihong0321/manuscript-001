@@ -6,6 +6,7 @@ COPY api/package.json api/package-lock.json* ./
 RUN npm ci --omit=dev
 
 COPY api/server.js ./
+COPY api/db/afterlife-data.json ./db/afterlife-data.json
 
 EXPOSE 3000
 

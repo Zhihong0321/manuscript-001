@@ -8,6 +8,7 @@ WORKDIR /app
 COPY api/package.json ./
 RUN npm install --omit=dev
 COPY api/server.js ./
+COPY api/db/afterlife-data.json ./db/afterlife-data.json
 
 # ─── Nginx setup (bust cache v2) ───
 RUN rm -f /etc/nginx/http.d/default.conf
